@@ -1,6 +1,7 @@
 #include "OpdsBookBrowserActivity.h"
 
 #include <GfxRenderer.h>
+#include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
 #include <OpdsStream.h>
@@ -194,21 +195,51 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   }
 
   std::string url = (path.find("http") == 0) ? path : UrlUtils::buildUrl(server.url, path);
-  LOG_DBG("OPDS", "Fetching: %s", url.c_str());
+  LOG_DBG("OPDS", "Fetching: %s (heap=%u)", url.c_str(), ESP.getFreeHeap());
+  
+  const std::string tempXMLPath = "/.crosspoint/.opds_temp.xml";
+  const auto downloadResult = HttpDownloader::downloadToFile(url, tempXMLPath, nullptr, nullptr, server.username, server.password);
+  
+  if (downloadResult != HttpDownloader::OK) {
+    Storage.remove(tempXMLPath.c_str());
+    state = BrowserState::ERROR;
+    errorMessage = tr(STR_FETCH_FEED_FAILED);
+    LOG_DBG("OPDS", "Download failed with error %d", downloadResult);
+    requestUpdate();
+    return;
+  }
+  
   OpdsParser parser;
   {
-    OpdsParserStream stream{parser};
-    if (!HttpDownloader::fetchUrl(url, stream, server.username, server.password)) {
+    HalFile xmlFile = Storage.open(tempXMLPath.c_str(), O_RDONLY);
+    if (!xmlFile) {
+      Storage.remove(tempXMLPath.c_str());
       state = BrowserState::ERROR;
-      errorMessage = tr(STR_FETCH_FEED_FAILED);
+      errorMessage = tr(STR_PARSE_FEED_FAILED);
+      LOG_DBG("OPDS", "Failed to open temp file for parsing");
       requestUpdate();
       return;
     }
+    
+    constexpr size_t CHUNK = 2048;
+    uint8_t buf[CHUNK];
+    while (xmlFile.available()) {
+      size_t bytesRead = xmlFile.read(buf, CHUNK);
+      if (bytesRead == 0) break;
+      parser.write(buf, bytesRead);
+    }
+    xmlFile.close();
   }
+
+  LOG_DBG("OPDS", "Parse complete: %zu entries, heap=%u", parser.getEntries().size(), ESP.getFreeHeap());
+
+  parser.flush();
+  Storage.remove(tempXMLPath.c_str());
 
   if (!parser) {
     state = BrowserState::ERROR;
     errorMessage = tr(STR_PARSE_FEED_FAILED);
+    LOG_DBG("OPDS", "Parse failed (likely out of memory)");
     requestUpdate();
     return;
   }

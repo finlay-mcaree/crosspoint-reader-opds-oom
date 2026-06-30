@@ -2,6 +2,7 @@
 
 #include <Logging.h>
 #include <XmlParserUtils.h>
+#include <Esp.h>
 
 #include <cstring>
 
@@ -157,6 +158,18 @@ void XMLCALL OpdsParser::endElement(void* userData, const XML_Char* name) {
 
   if (strcmp(name, "entry") == 0 || strstr(name, ":entry") != nullptr) {
     if (!self->currentEntry.title.empty() && !self->currentEntry.href.empty()) {
+      const uint32_t freeHeap = ESP.getFreeHeap();
+      // Writes are 2048 bytes, so + 1 to make sure we've got headroom
+      const uint32_t reqMinHeap = ESP.getMinFreeHeap() + 2048 + 1;
+      
+      // Don't add an entry if we're under req heap - code will abort() on oom
+      if (freeHeap < reqMinHeap) {
+        LOG_DBG("OPDS", "STOP: Heap exhausted after parsing %zu entries. Remaining heap=%u (required minimum=%u)", self->entries.size(), freeHeap, reqMinHeap);
+        self->inEntry = false;
+        self->currentEntry = OpdsEntry{};
+        return;
+      }
+      
       self->entries.push_back(self->currentEntry);
     }
     self->inEntry = false;
